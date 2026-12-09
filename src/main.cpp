@@ -1,9 +1,11 @@
+
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <vector>
 #include <string>
 #include <cmath>
+#include <algorithm>
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
@@ -14,6 +16,9 @@
 
 const unsigned int WIDTH = 1000;
 const unsigned int HEIGHT = 700;
+
+const unsigned int SHADOW_WIDTH = 2048;
+const unsigned int SHADOW_HEIGHT = 2048;
 
 const float GRAVITY = 18.0f;
 const float JUMP_POWER = 8.5f;
@@ -46,6 +51,15 @@ struct Hazard
     glm::vec3 size;
 };
 
+struct Particle
+{
+    glm::vec3 position;
+    glm::vec3 velocity;
+    float life;
+};
+
+std::vector<Particle> particles;
+
 std::vector<Platform> platforms =
 {
     {{0.0f, -0.5f, 0.0f},     {4.0f, 1.0f, 4.0f}, {0.2f, 0.6f, 0.9f}},
@@ -61,14 +75,24 @@ std::vector<Hazard> hazards =
     {{2.0f, 1.7f, -10.0f}, {0.8f, 0.8f, 0.8f}}
 };
 
+// Чтение файлов шейдеров
 std::string readFile(const char* path)
 {
     std::ifstream file(path);
+
+    if (!file.is_open())
+    {
+        std::cout << "Cannot open shader: " << path << std::endl;
+        return "";
+    }
+
     std::stringstream buffer;
     buffer << file.rdbuf();
+
     return buffer.str();
 }
 
+// Создание основной программы шейдеров
 GLuint createShaderProgram()
 {
     std::string vertexCode = readFile("shaders/vertex.glsl");
@@ -86,6 +110,7 @@ GLuint createShaderProgram()
     glCompileShader(fragmentShader);
 
     GLuint shaderProgram = glCreateProgram();
+
     glAttachShader(shaderProgram, vertexShader);
     glAttachShader(shaderProgram, fragmentShader);
     glLinkProgram(shaderProgram);
@@ -96,6 +121,36 @@ GLuint createShaderProgram()
     return shaderProgram;
 }
 
+// Создание программы для карты теней
+GLuint createDepthShaderProgram()
+{
+    std::string vertexCode = readFile("shaders/shadow_vertex.glsl");
+    std::string fragmentCode = readFile("shaders/shadow_fragment.glsl");
+
+    const char* vertexSource = vertexCode.c_str();
+    const char* fragmentSource = fragmentCode.c_str();
+
+    GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vertexShader, 1, &vertexSource, NULL);
+    glCompileShader(vertexShader);
+
+    GLuint fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fragmentShader, 1, &fragmentSource, NULL);
+    glCompileShader(fragmentShader);
+
+    GLuint program = glCreateProgram();
+
+    glAttachShader(program, vertexShader);
+    glAttachShader(program, fragmentShader);
+    glLinkProgram(program);
+
+    glDeleteShader(vertexShader);
+    glDeleteShader(fragmentShader);
+
+    return program;
+}
+
+// Создание геометрии куба
 void createCube(GLuint& VAO, GLuint& VBO)
 {
     float vertices[] =
@@ -151,18 +206,30 @@ void createCube(GLuint& VAO, GLuint& VBO)
 
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
 
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE,
-                          6 * sizeof(float), (void*)0);
+    glVertexAttribPointer(
+        0, 3, GL_FLOAT, GL_FALSE,
+        6 * sizeof(float), (void*)0
+    );
     glEnableVertexAttribArray(0);
 
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE,
-                          6 * sizeof(float), (void*)(3 * sizeof(float)));
+    glVertexAttribPointer(
+        1, 3, GL_FLOAT, GL_FALSE,
+        6 * sizeof(float), (void*)(3 * sizeof(float))
+    );
     glEnableVertexAttribArray(1);
+
+    glBindVertexArray(0);
 }
 
-void drawCube(GLuint shaderProgram, GLuint VAO,
-              glm::vec3 position, glm::vec3 size,
-              glm::vec3 color, float rotation = 0.0f)
+// Отрисовка куба
+void drawCube(
+    GLuint shaderProgram,
+    GLuint VAO,
+    glm::vec3 position,
+    glm::vec3 size,
+    glm::vec3 color,
+    float rotation = 0.0f
+)
 {
     glm::mat4 model(1.0f);
 
@@ -172,20 +239,28 @@ void drawCube(GLuint shaderProgram, GLuint VAO,
 
     glUniformMatrix4fv(
         glGetUniformLocation(shaderProgram, "model"),
-        1, GL_FALSE, glm::value_ptr(model)
+        1,
+        GL_FALSE,
+        glm::value_ptr(model)
     );
 
     glUniform3fv(
         glGetUniformLocation(shaderProgram, "objectColor"),
-        1, glm::value_ptr(color)
+        1,
+        glm::value_ptr(color)
     );
 
     glBindVertexArray(VAO);
     glDrawArrays(GL_TRIANGLES, 0, 36);
 }
 
-bool horizontalCollision(glm::vec3 a, glm::vec3 b,
-                         glm::vec3 sizeA, glm::vec3 sizeB)
+// Проверка пересечения по горизонтали
+bool horizontalCollision(
+    glm::vec3 a,
+    glm::vec3 b,
+    glm::vec3 sizeA,
+    glm::vec3 sizeB
+)
 {
     return
         std::abs(a.x - b.x) < (sizeA.x + sizeB.x) / 2.0f &&
@@ -222,6 +297,51 @@ bool hasGroundSupport()
     return false;
 }
 
+// Создание частиц при прыжке
+void createParticles()
+{
+    for (int i = 0; i < 12; i++)
+    {
+        Particle p;
+
+        p.position = playerPosition - glm::vec3(0.0f, 0.3f, 0.0f);
+
+        p.velocity = glm::vec3(
+            (i % 3 - 1) * 2.0f,
+            1.5f + (i % 4) * 0.5f,
+            (i % 4 - 2) * 1.0f
+        );
+
+        p.life = 0.7f;
+
+        particles.push_back(p);
+    }
+}
+
+// Обновление частиц
+void updateParticles(float deltaTime)
+{
+    for (Particle& particle : particles)
+    {
+        particle.position += particle.velocity * deltaTime;
+        particle.velocity.y -= 5.0f * deltaTime;
+        particle.life -= deltaTime;
+    }
+
+    particles.erase(
+        std::remove_if(
+            particles.begin(),
+            particles.end(),
+            [](const Particle& p)
+            {
+                return p.life <= 0.0f;
+            }
+        ),
+        particles.end()
+    );
+}
+
+// Перезапуск игры
 void resetGame()
 {
     playerPosition = glm::vec3(0.0f, 0.4f, 0.0f);
@@ -235,6 +355,8 @@ void resetGame()
     grounded = true;
     gameOver = false;
     gameWon = false;
+
+    particles.clear();
 }
 
 int main()
@@ -250,7 +372,11 @@ int main()
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
     GLFWwindow* window = glfwCreateWindow(
-        WIDTH, HEIGHT, "CubeJumper3D", NULL, NULL
+        WIDTH,
+        HEIGHT,
+        "CubeJumper3D",
+        NULL,
+        NULL
     );
 
     if (!window)
@@ -267,15 +393,76 @@ int main()
     if (glewInit() != GLEW_OK)
     {
         std::cout << "GLEW initialization failed\n";
+        glfwTerminate();
         return -1;
     }
 
     glEnable(GL_DEPTH_TEST);
 
+    // Создаём основную программу шейдеров
     GLuint shaderProgram = createShaderProgram();
 
+    // Создаём программу теней
+    GLuint depthShaderProgram = createDepthShaderProgram();
+
+    // Создаём геометрию куба
     GLuint VAO, VBO;
     createCube(VAO, VBO);
+
+    // Создаём буфер карты теней
+    GLuint depthMapFBO;
+    GLuint depthMap;
+
+    glGenFramebuffers(1, &depthMapFBO);
+    glGenTextures(1, &depthMap);
+
+    glBindTexture(GL_TEXTURE_2D, depthMap);
+
+    glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_DEPTH_COMPONENT,
+        SHADOW_WIDTH,
+        SHADOW_HEIGHT,
+        0,
+        GL_DEPTH_COMPONENT,
+        GL_FLOAT,
+        NULL
+    );
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+
+    float borderColor[] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+    glTexParameterfv(
+        GL_TEXTURE_2D,
+        GL_TEXTURE_BORDER_COLOR,
+        borderColor
+    );
+
+    glBindFramebuffer(GL_FRAMEBUFFER, depthMapFBO);
+
+    glFramebufferTexture2D(
+        GL_FRAMEBUFFER,
+        GL_DEPTH_ATTACHMENT,
+        GL_TEXTURE_2D,
+        depthMap,
+        0
+    );
+
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    {
+        std::cout << "Shadow framebuffer is not complete\n";
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     float lastFrame = 0.0f;
 
@@ -316,13 +503,13 @@ int main()
             if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
                 playerPosition.z += PLAYER_SPEED * deltaTime;
 
-            // Если куб стоял на платформе, проверяем, не сошёл ли он с края
+            // Проверяем, не сошёл ли куб с края платформы
             if (grounded && !hasGroundSupport())
             {
                 grounded = false;
             }
 
-            // Прыжок возможен только с платформы
+            // Прыжок
             if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS && grounded)
             {
                 verticalSpeed = JUMP_POWER;
@@ -330,16 +517,18 @@ int main()
 
                 targetRotation = jumpRotation - glm::radians(90.0f);
                 isRotating = true;
+
+                createParticles();
             }
 
-            // Гравитация действует, когда куб находится в воздухе
+            // Гравитация
             if (!grounded)
             {
                 verticalSpeed -= GRAVITY * deltaTime;
                 playerPosition.y += verticalSpeed * deltaTime;
             }
 
-            // Поворот куба ровно на 90 градусов
+            // Поворот куба на 90 градусов
             if (isRotating)
             {
                 float difference = targetRotation - jumpRotation;
@@ -359,7 +548,7 @@ int main()
                 }
             }
 
-            // Проверка приземления на платформы
+            // Проверка приземления
             if (!grounded && verticalSpeed <= 0.0f)
             {
                 float currentBottom = playerPosition.y - PLAYER_SIZE / 2.0f;
@@ -369,7 +558,6 @@ int main()
                     float platformTop =
                         platform.position.y + platform.size.y / 2.0f;
 
-                    // Проверяем, пересёк ли куб верх платформы сверху вниз
                     bool crossedPlatform =
                         previousBottom >= platformTop - 0.02f &&
                         currentBottom <= platformTop;
@@ -392,6 +580,7 @@ int main()
                 if (isAbovePlatform(finishPlatform))
                 {
                     float playerBottom = playerPosition.y - PLAYER_SIZE / 2.0f;
+
                     float finishTop =
                         finishPlatform.position.y + finishPlatform.size.y / 2.0f;
 
@@ -418,12 +607,15 @@ int main()
                 }
             }
 
-            // Проверка падения за пределы уровня
+            // Проверка падения
             if (playerPosition.y < -5.0f)
             {
                 gameOver = true;
             }
         }
+
+        // Обновление частиц
+        updateParticles(deltaTime);
 
         // Камера
         glm::vec3 cameraPosition(
@@ -445,29 +637,123 @@ int main()
             100.0f
         );
 
-        glClearColor(0.08f, 0.09f, 0.15f, 1.0f);
+        // Положение источника света
+        glm::vec3 lightPos(3.0f, 8.0f, 3.0f);
+
+        // Матрицы для источника света
+        glm::mat4 lightProjection = glm::ortho(
+            -25.0f, 25.0f,
+            -25.0f, 25.0f,
+            1.0f, 50.0f
+        );
+
+        glm::mat4 lightView = glm::lookAt(
+            lightPos,
+            glm::vec3(0.0f, 0.0f, -9.0f),
+            glm::vec3(0.0f, 1.0f, 0.0f)
+        );
+
+        glm::mat4 lightSpaceMatrix = lightProjection * lightView;
+
+        // создание карты теней
+        glViewport(0, 0, SHADOW_WIDTH, SHADOW_HEIGHT);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, depthMapFBO);
+        glClear(GL_DEPTH_BUFFER_BIT);
+
+        glUseProgram(depthShaderProgram);
+
+        glUniformMatrix4fv(
+            glGetUniformLocation(depthShaderProgram, "lightSpaceMatrix"),
+            1,
+            GL_FALSE,
+            glm::value_ptr(lightSpaceMatrix)
+        );
+
+        // Платформы
+        for (const Platform& platform : platforms)
+        {
+            drawCube(
+                depthShaderProgram,
+                VAO,
+                platform.position,
+                platform.size,
+                platform.color
+            );
+        }
+
+        // Ловушки
+        for (const Hazard& hazard : hazards)
+        {
+            drawCube(
+                depthShaderProgram,
+                VAO,
+                hazard.position,
+                hazard.size,
+                glm::vec3(0.9f, 0.1f, 0.1f)
+            );
+        }
+
+        // Игрок
+        drawCube(
+            depthShaderProgram,
+            VAO,
+            playerPosition,
+            glm::vec3(PLAYER_SIZE),
+            glm::vec3(0.2f, 0.7f, 1.0f),
+            jumpRotation
+        );
+
+        // Возвращаем обычный экран
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, WIDTH, HEIGHT);
+
+        // обычная отрисовка
+        glClearColor(0.015f, 0.02f, 0.07f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         glUseProgram(shaderProgram);
 
         glUniformMatrix4fv(
             glGetUniformLocation(shaderProgram, "view"),
-            1, GL_FALSE, glm::value_ptr(view)
+            1,
+            GL_FALSE,
+            glm::value_ptr(view)
         );
 
         glUniformMatrix4fv(
             glGetUniformLocation(shaderProgram, "projection"),
-            1, GL_FALSE, glm::value_ptr(projection)
+            1,
+            GL_FALSE,
+            glm::value_ptr(projection)
         );
 
-        glUniform3f(
+        glUniformMatrix4fv(
+            glGetUniformLocation(shaderProgram, "lightSpaceMatrix"),
+            1,
+            GL_FALSE,
+            glm::value_ptr(lightSpaceMatrix)
+        );
+
+        glUniform3fv(
             glGetUniformLocation(shaderProgram, "lightPos"),
-            3.0f, 8.0f, 3.0f
+            1,
+            glm::value_ptr(lightPos)
         );
 
         glUniform3fv(
             glGetUniformLocation(shaderProgram, "viewPos"),
-            1, glm::value_ptr(cameraPosition)
+            1,
+            glm::value_ptr(cameraPosition)
+        );
+
+        // Подключаем карту теней
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, depthMap);
+
+        glUniform1i(
+            glGetUniformLocation(shaderProgram, "shadowMap"),
+            0
         );
 
         // Отрисовка платформ
@@ -504,6 +790,25 @@ int main()
             jumpRotation
         );
 
+        // Отрисовка частиц
+        for (const Particle& particle : particles)
+        {
+            float brightness = particle.life / 0.7f;
+
+            drawCube(
+                shaderProgram,
+                VAO,
+                particle.position,
+                glm::vec3(0.08f),
+                glm::vec3(
+                    0.1f * brightness,
+                    0.7f * brightness,
+                    1.0f * brightness
+                )
+            );
+        }
+
+        // Название окна
         if (gameOver)
             glfwSetWindowTitle(window, "GAME OVER - Press R to restart");
         else if (gameWon)
@@ -514,9 +819,15 @@ int main()
         glfwSwapBuffers(window);
     }
 
+    // Очистка ресурсов
     glDeleteVertexArrays(1, &VAO);
     glDeleteBuffers(1, &VBO);
+
+    glDeleteFramebuffers(1, &depthMapFBO);
+    glDeleteTextures(1, &depthMap);
+
     glDeleteProgram(shaderProgram);
+    glDeleteProgram(depthShaderProgram);
 
     glfwTerminate();
 
