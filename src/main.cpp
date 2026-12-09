@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -16,6 +15,16 @@
 
 const unsigned int WIDTH = 1000;
 const unsigned int HEIGHT = 700;
+
+int framebufferWidth = WIDTH;
+int framebufferHeight = HEIGHT;
+
+void framebufferSizeCallback(GLFWwindow* window, int width, int height)
+{
+    framebufferWidth = width;
+    framebufferHeight = height;
+    glViewport(0, 0, width, height);
+}
 
 const unsigned int SHADOW_WIDTH = 2048;
 const unsigned int SHADOW_HEIGHT = 2048;
@@ -56,6 +65,7 @@ struct Particle
     glm::vec3 position;
     glm::vec3 velocity;
     float life;
+    glm::vec3 color;
 };
 
 std::vector<Particle> particles;
@@ -313,6 +323,32 @@ void createParticles()
         );
 
         p.life = 0.7f;
+        p.color = glm::vec3(0.1f, 0.7f, 1.0f);
+
+        particles.push_back(p);
+    }
+}
+
+// Частицы при приземлении
+void createLandingParticles(const glm::vec3& platformColor)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        Particle p;
+
+        p.position = playerPosition - glm::vec3(0.0f, PLAYER_SIZE / 2.0f, 0.0f);
+
+        float angle = (6.2831853f * i) / 16.0f;
+        float speed = 1.2f + (i % 4) * 0.25f;
+
+        p.velocity = glm::vec3(
+            std::cos(angle) * speed,
+            0.8f + (i % 3) * 0.25f,
+            std::sin(angle) * speed
+        );
+
+        p.life = 0.55f;
+        p.color = platformColor;
 
         particles.push_back(p);
     }
@@ -374,7 +410,7 @@ int main()
     GLFWwindow* window = glfwCreateWindow(
         WIDTH,
         HEIGHT,
-        "CubeJumper3D",
+        "Platformer",
         NULL,
         NULL
     );
@@ -387,6 +423,10 @@ int main()
     }
 
     glfwMakeContextCurrent(window);
+
+    glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
+    glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+    glViewport(0, 0, framebufferWidth, framebufferHeight);
 
     glewExperimental = GL_TRUE;
 
@@ -430,8 +470,8 @@ int main()
         NULL
     );
 
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
@@ -476,6 +516,10 @@ int main()
             deltaTime = 0.05f;
 
         glfwPollEvents();
+
+        // Не рисуем кадр, если окно свёрнуто и его размер равен нулю.
+        if (framebufferWidth == 0 || framebufferHeight == 0)
+            continue;
 
         if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
             glfwSetWindowShouldClose(window, true);
@@ -567,6 +611,7 @@ int main()
                         playerPosition.y = platformTop + PLAYER_SIZE / 2.0f;
                         verticalSpeed = 0.0f;
                         grounded = true;
+                        createLandingParticles(platform.color);
                         break;
                     }
                 }
@@ -630,9 +675,13 @@ int main()
             glm::vec3(0.0f, 1.0f, 0.0f)
         );
 
+        float aspectRatio = 1.0f;
+        if (framebufferHeight > 0)
+            aspectRatio = (float)framebufferWidth / (float)framebufferHeight;
+
         glm::mat4 projection = glm::perspective(
             glm::radians(45.0f),
-            (float)WIDTH / (float)HEIGHT,
+            aspectRatio,
             0.1f,
             100.0f
         );
@@ -661,6 +710,10 @@ int main()
         glBindFramebuffer(GL_FRAMEBUFFER, depthMapFBO);
         glClear(GL_DEPTH_BUFFER_BIT);
 
+        // Небольшое смещение глубины уменьшает self-shadowing
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(2.0f, 4.0f);
+
         glUseProgram(depthShaderProgram);
 
         glUniformMatrix4fv(
@@ -668,6 +721,15 @@ int main()
             1,
             GL_FALSE,
             glm::value_ptr(lightSpaceMatrix)
+        );
+
+        // Поверхность под платформами (участвует в построении карты теней).
+        drawCube(
+            depthShaderProgram,
+            VAO,
+            glm::vec3(0.0f, -3.0f, -9.0f),
+            glm::vec3(60.0f, 0.2f, 60.0f),
+            glm::vec3(0.12f, 0.42f, 0.16f)
         );
 
         // Платформы
@@ -704,12 +766,13 @@ int main()
             jumpRotation
         );
 
-        // Возвращаем обычный экран
+        // Возвращаем обычный экран и отключаем смещение глубины.
+        glDisable(GL_POLYGON_OFFSET_FILL);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, WIDTH, HEIGHT);
+        glViewport(0, 0, framebufferWidth, framebufferHeight);
 
         // обычная отрисовка
-        glClearColor(0.015f, 0.02f, 0.07f, 1.0f);
+        glClearColor(0.95f, 0.43f, 0.20f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         glUseProgram(shaderProgram);
@@ -756,6 +819,15 @@ int main()
             0
         );
 
+        // Поверхность под платформами.
+        drawCube(
+            shaderProgram,
+            VAO,
+            glm::vec3(0.0f, -3.0f, -9.0f),
+            glm::vec3(60.0f, 0.2f, 60.0f),
+            glm::vec3(0.12f, 0.42f, 0.16f)
+        );
+
         // Отрисовка платформ
         for (const Platform& platform : platforms)
         {
@@ -800,11 +872,7 @@ int main()
                 VAO,
                 particle.position,
                 glm::vec3(0.08f),
-                glm::vec3(
-                    0.1f * brightness,
-                    0.7f * brightness,
-                    1.0f * brightness
-                )
+                particle.color * brightness
             );
         }
 
@@ -814,7 +882,7 @@ int main()
         else if (gameWon)
             glfwSetWindowTitle(window, "YOU WIN! - Press R to restart");
         else
-            glfwSetWindowTitle(window, "CubeJumper3D");
+            glfwSetWindowTitle(window, "Platformer");
 
         glfwSwapBuffers(window);
     }
