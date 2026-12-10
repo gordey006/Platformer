@@ -1,5 +1,15 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.sln.docstates
+
+# CMake build
 build/
+out/
+cmake-build-*/
+
+# Executable files
 *.exe
-*.o
-*.a
-.vscode/
+*.dll
+*.pdb
